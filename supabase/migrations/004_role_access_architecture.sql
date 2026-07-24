@@ -190,6 +190,19 @@ create table if not exists public.audit_events (
   created_at timestamptz not null default now()
 );
 
+create table if not exists public.support_requests (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  subject text not null,
+  message text not null,
+  status text not null default 'open' check (
+    status in ('open', 'in_progress', 'resolved', 'closed')
+  ),
+  admin_note text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
 create index if not exists verification_applications_status_idx
   on public.verification_applications(status, created_at desc);
 create index if not exists review_assignments_qazi_idx
@@ -204,6 +217,8 @@ create index if not exists notifications_user_idx
   on public.notifications(user_id, read_at, created_at desc);
 create index if not exists audit_events_target_idx
   on public.audit_events(target_type, target_id, created_at desc);
+create index if not exists support_requests_user_idx
+  on public.support_requests(user_id, status, created_at desc);
 
 insert into storage.buckets (
   id, name, public, file_size_limit, allowed_mime_types
@@ -662,6 +677,156 @@ $$;
 revoke all on function public.update_qazi_appointment(uuid, text) from public;
 grant execute on function public.update_qazi_appointment(uuid, text) to authenticated;
 
+create or replace function public.admin_decide_verification(
+  target_application uuid,
+  decision text,
+  decision_note text
+)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  application_record public.verification_applications;
+begin
+  if not public.is_super_admin() then
+    raise exception 'Super Admin authority required';
+  end if;
+  if decision not in ('approved', 'rejected') then
+    raise exception 'Invalid verification decision';
+  end if;
+  if length(trim(decision_note)) < 10 then
+    raise exception 'A recorded decision reason is required';
+  end if;
+
+  select * into application_record
+  from public.verification_applications
+  where id = target_application and status = 'pending'
+  for update;
+
+  if not found then
+    raise exception 'Pending verification application not found';
+  end if;
+  if application_record.applicant_id = auth.uid() then
+    raise exception 'A Super Admin cannot approve their own privileged authority';
+  end if;
+
+  update public.verification_applications
+  set status = decision,
+      reviewer_id = auth.uid(),
+      reviewer_note = trim(decision_note),
+      decided_at = now(),
+      updated_at = now()
+  where id = target_application;
+
+  update public.role_assignments
+  set status = case when decision = 'approved' then 'verified' else 'rejected' end,
+      verified_at = case when decision = 'approved' then now() else null end,
+      verified_by = auth.uid(),
+      updated_at = now()
+  where user_id = application_record.applicant_id
+    and primary_role = application_record.requested_role;
+
+  insert into public.audit_events(
+    actor_id, action, target_type, target_id, reason, event_data
+  )
+  values (
+    auth.uid(),
+    'verification.' || decision,
+    'verification_application',
+    target_application,
+    trim(decision_note),
+    jsonb_build_object(
+      'applicant_id', application_record.applicant_id,
+      'requested_role', application_record.requested_role
+    )
+  );
+end;
+$$;
+
+revoke all on function public.admin_decide_verification(
+  uuid, text, text
+) from public;
+grant execute on function public.admin_decide_verification(
+  uuid, text, text
+) to authenticated;
+
+create or replace function public.admin_set_account_status(
+  target_user uuid,
+  next_status text,
+  reason_text text
+)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  previous_status text;
+begin
+  if not public.is_super_admin() then
+    raise exception 'Super Admin authority required';
+  end if;
+  if target_user = auth.uid() then
+    raise exception 'Use another audited administrator to change your account status';
+  end if;
+  if next_status not in ('active', 'verified', 'rejected', 'suspended') then
+    raise exception 'Invalid account status';
+  end if;
+  if length(trim(reason_text)) < 10 then
+    raise exception 'A recorded reason is required';
+  end if;
+
+  select status into previous_status
+  from public.role_assignments
+  where user_id = target_user
+  for update;
+
+  if previous_status is null then
+    raise exception 'Role assignment not found';
+  end if;
+
+  update public.role_assignments
+  set status = next_status,
+      updated_at = now()
+  where user_id = target_user;
+
+  insert into public.audit_events(
+    actor_id, action, target_type, target_id, reason, event_data
+  )
+  values (
+    auth.uid(),
+    'account.status_changed',
+    'role_assignment',
+    target_user,
+    trim(reason_text),
+    jsonb_build_object(
+      'previous_status', previous_status,
+      'next_status', next_status
+    )
+  );
+
+  insert into public.notifications(
+    user_id, title, body, category, href
+  )
+  values (
+    target_user,
+    'Account authority status changed',
+    'Your platform authority is now ' || next_status || '.',
+    'security',
+    '/role'
+  );
+end;
+$$;
+
+revoke all on function public.admin_set_account_status(
+  uuid, text, text
+) from public;
+grant execute on function public.admin_set_account_status(
+  uuid, text, text
+) to authenticated;
+
 create or replace function public.notify_verification_decision()
 returns trigger
 language plpgsql
@@ -870,6 +1035,7 @@ alter table public.beneficiary_assignments enable row level security;
 alter table public.documents enable row level security;
 alter table public.notifications enable row level security;
 alter table public.audit_events enable row level security;
+alter table public.support_requests enable row level security;
 
 drop policy if exists "own role read" on public.role_assignments;
 create policy "own role read"
@@ -1252,6 +1418,26 @@ create policy "audit read scoped"
 on public.audit_events for select
 using (actor_id = auth.uid() or public.is_super_admin());
 
+drop policy if exists "own support requests read" on public.support_requests;
+create policy "own support requests read"
+on public.support_requests for select
+using (user_id = auth.uid() or public.is_super_admin());
+
+drop policy if exists "own support requests create" on public.support_requests;
+create policy "own support requests create"
+on public.support_requests for insert
+with check (
+  user_id = auth.uid()
+  and status = 'open'
+  and admin_note is null
+);
+
+drop policy if exists "admin support requests update" on public.support_requests;
+create policy "admin support requests update"
+on public.support_requests for update
+using (public.is_super_admin())
+with check (public.is_super_admin());
+
 drop policy if exists "private document upload" on storage.objects;
 create policy "private document upload"
 on storage.objects for insert to authenticated
@@ -1327,6 +1513,12 @@ for each row execute function public.set_updated_at();
 drop trigger if exists documents_set_updated_at on public.documents;
 create trigger documents_set_updated_at
 before update on public.documents
+for each row execute function public.set_updated_at();
+
+drop trigger if exists support_requests_set_updated_at
+  on public.support_requests;
+create trigger support_requests_set_updated_at
+before update on public.support_requests
 for each row execute function public.set_updated_at();
 
 drop trigger if exists verification_application_notify
